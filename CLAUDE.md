@@ -81,6 +81,7 @@ path** (texture, layer structure, feed) belongs in `spiralPath()` or
 | `facet()` | Wraps a surface function to give it `n_facets` sides, with `twist`. Each side is a circular arc; `puff` is its relative curvature k (0 flat, 1 round, >1 lobed, <0 scalloped), see `facetArc()`. |
 | `segmentProfile()`, `segPoint()` | Segmented profile mode (`params.segmented`, experimental): the profile is `profileSegs`, a chain of arc and bezier segments, instead of the spline. `segmentProfile()` wraps it as a curve with the spline's `getPoint(u)`, and `updateSplineOutline()` puts it in `surface.spline`. |
 | `drawProfileEditor()`, `profilePointerDown()` etc. | The 2D editor for the segmented profile: the `#profile-editor` SVG panel at the bottom left. After any edit to `profileSegs` call `profileChanged()`. |
+| `teardrop()`, `teardropRadius()` | Wraps a surface function to give it a teardrop section: the round section plus one tip joined by two arcs, set by `tear_length` and `tear_angle`. Used in place of `facet()` when `params.teardrop` is on. |
 | `bbox()` | Bounding box of the current pot in scene units. |
 | `scale_factor()` | Millimeters per scene unit for export. Default fits the pot in a `max_height` x `max_width` box; `set_height` overrides with `target_height`. |
 | `spiralPath()` | The wall toolpath: one turn per layer, rising continuously. Applies the texture. Prepends `bottomPath()` when `params.bottom`. |

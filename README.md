@@ -27,6 +27,11 @@ not work. Any recent Chrome, Firefox or Safari is fine.
 
 - **Control points** are the red spheres. Drag them to change the profile.
   `addPoint` and `removePoint` in the panel add or remove one at the top.
+- **teardrop / tip length / tip angle** give the section a single tip in place
+  of facets. Tip length is how far the tip stands out, as a fraction of the
+  radius. Tip angle is the angle at the tip: 180 is no corner at all, smaller
+  angles go through a pointed egg, the classic teardrop with straight sides,
+  and concave sides, down to a cusp at 0. Twist carries the tip around the pot.
 - **Copy share link** puts the current design in a link and copies it. Opening
   the link opens pot toy with that design, so a design can go back and forth
   by email or message. The design is in the part of the address after `#`,
@@ -39,16 +44,23 @@ not work. Any recent Chrome, Firefox or Safari is fine.
   circular arc (straight when its green handle is on the chord) or a cubic
   bezier (blue handles). Click a segment or point to select it, then split
   the segment, switch its type, or delete the point. A joint is smooth (round
-  marker: the segments stay tangent) or a corner (square marker); "smooth /
-  corner" switches the selected point.
+  marker: the segments stay tangent) or a corner (square marker); the last
+  button switches the selected point, and reads "corner" or "smooth" for what
+  a press will make it.
   The orange arrows under the first point move the whole profile toward or
   away from the axis.
+  Each point has a dotted level line with a handle at the right edge. Dragging
+  it re-proportions the heights: everything below is stretched or squeezed
+  toward the bottom and everything above toward the top, so each side keeps
+  its proportions. The top level scales the whole height.
   On a small screen the window is split, with the pot in one part and the
   editor in the other.
 - **Double click or double tap** the 3D view to bring the whole pot back into view.
 - **facet / n_facets / twist / facet curvature / squash** change the cross-section.
   Each facet side is a circular arc; facet curvature is 0 for flat sides, 1 for
   round (unfaceted), above 1 for lobes, below 0 for scallops.
+  With two facets the section is a lens with two points, and the curvature
+  runs from nearly flat to 1.
   The facets fade out toward the bottom so the foot is round; "facets reach
   the foot" turns the fade off.
 - **Texture** has two sections.

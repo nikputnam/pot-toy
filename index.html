@@ -76,10 +76,10 @@
 
 		<div id="profile-editor">
 			<div>
-				<button data-act="split">split segment</button>
-				<button data-act="type">arc / b&eacute;zier</button>
-				<button data-act="delete">delete point</button>
-				<button data-act="smooth">smooth / corner</button>
+				<button data-act="split">split</button>
+				<button data-act="type">arc/bez</button>
+				<button data-act="delete">delete</button>
+				<button data-act="smooth">smooth</button>
 			</div>
 			<svg width="300" height="380"></svg>
 			<div>click a segment or point to select it; drag the handles</div>
@@ -166,6 +166,9 @@
 				twist: 0.0, 
 				puff: 0.0, 
 				facet_foot: false,
+				teardrop: false,
+				tear_length: 0.5,
+				tear_angle: 60.0,
 				squash: 1.0, 
 				uniform: false,
 				tension: 0.5,
@@ -429,6 +432,8 @@
 			// Most negative k for facetArc: there neighbouring sides are tangent where
 			// they meet (a cusp along the radius); past it they cross each other.
 			function facetKMin( n_facets ) {
+				// two flat sides are the same line, a section with no inside: stop short of it
+				if ( n_facets <= 2 ) { return 0.05 }
 				return -1.0/Math.tan( Math.PI/n_facets );
 			}
 
@@ -459,6 +464,53 @@
 					pt.x += rx;
 					pt.y += ry;
 					pt.z += rz;
+				}
+			}
+
+			// Teardrop section: the round section with one tip. The tip is d times the
+			// radius from the axis, and two mirror-image circular arcs (the flanks) run
+			// from it to the round body, which they meet tangentially. beta is half the
+			// angle between the flanks at the tip, in radians: at 90 degrees they are one
+			// larger circle with no corner, at asin(1/d) they are straight (a circle and
+			// its two tangent lines), below that they are concave, and at 0 they meet in
+			// a cusp. Returns the distance from the axis at the angle alpha from the tip,
+			// 0..pi, for a body of radius 1.
+			function teardropRadius( alpha, d, beta ) {
+				const sb = Math.sin( beta ), cb = Math.cos( beta )
+				const den = d*sb - 1.0
+				if ( Math.abs( den ) < 1e-6 ) {
+					// straight flanks
+					if ( alpha >= Math.acos( 1.0/d ) ) { return 1.0 }
+					return d*sb/Math.sin( alpha + beta )
+				}
+				// the flank's circle: its center, and its radius s, negative when concave
+				const s = ( d*d - 1.0 )/( 2.0*den )
+				const cx = d - s*sb, cy = -s*cb
+				// it touches the body on the line through the two centers
+				const side = s > 0.0 ? -1.0 : 1.0
+				if ( alpha >= Math.abs( Math.atan2( side*cy, side*cx ) ) ) { return 1.0 }
+				const b = Math.cos( alpha )*cx + Math.sin( alpha )*cy
+				const root = Math.sqrt( Math.max( 0.0, b*b - cx*cx - cy*cy + s*s ) )
+				return s > 0.0 ? b + root : b - root
+			}
+
+			// Wraps a surface function to give it a teardrop section, see teardropRadius().
+			// length is how far the tip is beyond the surface, as a fraction of the
+			// radius; angle is the whole angle at the tip, in degrees. The tip is at
+			// v = 0 and goes around with twist. Like the facets, the tip fades out toward
+			// the bottom unless to_foot.
+			function teardrop( surf, twist, length, angle, to_foot ) {
+				const beta = Math.max( 0.0, Math.min( 90.0, 0.5*angle ) )*Math.PI/180.0
+				return function( u, v0, pt ) {
+					surf( u, v0 + u*twist, pt )
+					const len = length*( to_foot ? 1.0 : ( 1 - Math.exp( -u*10.0 ) ) )
+					if ( len <= 1e-9 ) { return }
+					// the angle from the tip, either way around
+					let a = v0 - Math.floor( v0 )
+					if ( a > 0.5 ) { a = 1.0 - a }
+					const g = teardropRadius( 2.0*Math.PI*a, 1.0 + len, beta )
+					pt.x *= g
+					pt.z *= g
 				}
 			}
 
@@ -504,8 +556,9 @@
 			let profileSel = null
 			let profileDrag = null
 			// model to editor pixels: px = pad + (x - x0)*k, py = height - pad - foot - (y - y0)*k
-			// foot is room under the profile for the radius handle
-			const profileView = { k: 1.0, x0: 0.0, y0: 0.0, pad: 18, foot: 18 }
+			// foot is room under the profile for the radius handle, side is room at the
+			// right for the level handles
+			const profileView = { k: 1.0, x0: 0.0, y0: 0.0, pad: 18, foot: 18, side: 24 }
 			const SEG_LUT = 24
 
 			// undo history of the control point positions; see pushUndo()
@@ -541,6 +594,8 @@
 				let fn = params.loft ? loft( surface.columns, params.squash ) : sor( surface.spline, params.squash );
 				if (params.facet == true) {
 					fn = facet( fn, params.n_facets, params.twist, params.puff, params.facet_foot ) ;
+				} else if (params.teardrop == true) {
+					fn = teardrop( fn, params.twist, params.tear_length, params.tear_angle, params.facet_foot ) ;
 				}
 				return fn
 			}
@@ -818,6 +873,20 @@
 				smoothDown( m, i )
 			}
 
+			// The points that get a level line in the editor: every one above the bottom.
+			// Dragging a level re-proportions the heights; see the 'level' drag in
+			// profilePointerMove().
+			function levelNodes( m ) {
+				let hi = m.nodes[0].y
+				for ( const nd of m.nodes ) { hi = Math.max( hi, nd.y ) }
+				const eps = 1e-6*Math.max( hi - m.nodes[0].y, 1e-9 )
+				const out = []
+				for ( let i = 1; i < m.nodes.length; i++ ) {
+					if ( m.nodes[i].y - m.nodes[0].y > eps ) { out.push( i ) }
+				}
+				return out
+			}
+
 			// Fit the whole profile, with its handles, in the editor.
 			function fitProfileView() {
 				const svg = document.querySelector( '#profile-editor svg' )
@@ -836,7 +905,7 @@
 					y0 = Math.min( y0, q.y ); y1 = Math.max( y1, q.y )
 				}
 				const pad = profileView.pad
-				profileView.k = Math.min( ( W - 2*pad )/Math.max( x1 - x0, 1e-6 ), ( H - 2*pad - profileView.foot )/Math.max( y1 - y0, 1e-6 ) )
+				profileView.k = Math.min( ( W - 2*pad - profileView.side )/Math.max( x1 - x0, 1e-6 ), ( H - 2*pad - profileView.foot )/Math.max( y1 - y0, 1e-6 ) )
 				profileView.x0 = x0
 				profileView.y0 = y0
 			}
@@ -859,6 +928,13 @@
 				h += `<line x1="${X(0)}" y1="0" x2="${X(0)}" y2="${H}" stroke="#555" stroke-dasharray="4 4"/>`
 				h += `<line x1="0" y1="${Y(m.nodes[0].y)}" x2="${W}" y2="${Y(m.nodes[0].y)}" stroke="#333"/>`
 				h += `<line x1="${X(0)}" y1="${Y(m.nodes[0].y)}" x2="${X(m.nodes[0].x)}" y2="${Y(m.nodes[0].y)}" stroke="#888" stroke-width="2"/>`
+				// the level of each point: a dotted line with a handle at the right edge
+				for ( const i of levelNodes( m ) ) {
+					const ly = parseFloat( Y(m.nodes[i].y) ), lx = W - 13
+					h += `<line x1="0" y1="${ly}" x2="${lx-9}" y2="${ly}" stroke="#777" stroke-dasharray="2 5"/>`
+					h += `<path d="M${lx},${ly-10} l6,7 h-12 z M${lx},${ly+10} l6,-7 h-12 z" fill="#9bd"/>`
+					h += `<rect x="${lx-9}" y="${ly-11}" width="18" height="22" fill="transparent" data-k="level" data-i="${i}" style="cursor:ns-resize"/>`
+				}
 				let handles = ''
 				for ( let i = 0; i < m.segs.length; i++ ) {
 					const sg = m.segs[i], a = m.nodes[i], b = m.nodes[i+1]
@@ -894,6 +970,9 @@
 				panel.querySelector( '[data-act="type"]' ).disabled = selSeg < 0
 				panel.querySelector( '[data-act="delete"]' ).disabled = !( selNode > 0 && selNode < m.nodes.length-1 )
 				panel.querySelector( '[data-act="smooth"]' ).disabled = !( selNode > 0 && selNode < m.nodes.length-1 )
+				// short labels, to fit one row on a phone; these two say what a press will do
+				panel.querySelector( '[data-act="type"]' ).textContent = selSeg < 0 ? 'arc/bez' : ( m.segs[selSeg].type == 'bezier' ? 'to arc' : 'to bez' )
+				panel.querySelector( '[data-act="smooth"]' ).textContent = smoothAt( m, selNode ) ? 'corner' : 'smooth'
 			}
 
 			// after an edit to profileSegs: rebuild the pot and redraw the editor
@@ -942,6 +1021,11 @@
 				}
 				// the radius handle is drawn 20 pixels under the first point
 				tryHandle( 'shift', NaN, m.nodes[0].x, m.nodes[0].y, 20 )
+				// the level handles are at the right edge
+				for ( const i of levelNodes( m ) ) {
+					const d = Math.hypot( r.width - 13 - px, r.height - v.pad - v.foot - ( m.nodes[i].y - v.y0 )*v.k - py )
+					if ( d < best_d ) { best_d = d; best = { k: 'level', i: i } }
+				}
 				return best
 			}
 
@@ -951,7 +1035,7 @@
 				const k = pick !== null ? pick.k : ( event.target.dataset ? event.target.dataset.k : undefined )
 				if ( k === undefined ) { profileSel = null; drawProfileEditor(); return }
 				const i = pick !== null ? pick.i : parseInt( event.target.dataset.i )
-				profileSel = k == 'shift' ? null : { kind: k == 'node' ? 'node' : 'seg', i: i }
+				profileSel = ( k == 'shift' || k == 'level' ) ? null : { kind: k == 'node' ? 'node' : 'seg', i: i }
 				if ( k != 'seg' ) {
 					pushUndo()
 					// the handle keeps its distance from the press, so it does not jump to it
@@ -961,6 +1045,8 @@
 					else if ( k == 'c1' || k == 'c2' ) { hp = profileSegs.segs[i][k] }
 					else if ( k == 'arc' ) { hp = segPoint( profileSegs, i, 0.5, new THREE.Vector3() ) }
 					profileDrag = { k: k, i: i, last: at, off: { x: hp.x - at.x, y: hp.y - at.y } }
+					// a level drag works from the profile as it was when the drag began
+					if ( k == 'level' ) { profileDrag.snap = JSON.stringify( profileSegs ) }
 					event.currentTarget.setPointerCapture( event.pointerId )
 				}
 				drawProfileEditor()
@@ -980,6 +1066,36 @@
 						if ( sg.type == 'bezier' ) { sg.c1.x += dx; sg.c2.x += dx }
 					}
 					d.last.x += dx
+				} else if ( d.k == 'level' ) {
+					// Move this point's level. Everything below it is scaled in height toward
+					// the bottom, and everything above it toward the top, so each side keeps
+					// its proportions and the total height stays. The top level has nothing
+					// above it: it scales the whole height. Radii do not change.
+					const s0 = JSON.parse( d.snap )
+					const lo = s0.nodes[0].y
+					let hi = lo
+					for ( const nd of s0.nodes ) { hi = Math.max( hi, nd.y ) }
+					const span = hi - lo
+					const yj = s0.nodes[d.i].y
+					let ny = yj + ( q.y - d.last.y )
+					let f
+					if ( hi - yj < 1e-6*span ) {
+						ny = Math.max( lo + 0.05*span, ny )
+						const a = ( ny - lo )/( yj - lo )
+						f = y => lo + ( y - lo )*a
+					} else {
+						ny = Math.max( lo + 0.02*span, Math.min( hi - 0.02*span, ny ) )
+						const a = ( ny - lo )/( yj - lo ), b = ( hi - ny )/( hi - yj )
+						f = y => y <= yj ? lo + ( y - lo )*a : hi - ( hi - y )*b
+					}
+					for ( const nd of s0.nodes ) { nd.y = f( nd.y ) }
+					for ( const sg of s0.segs ) {
+						if ( sg.type == 'bezier' ) { sg.c1.y = f( sg.c1.y ); sg.c2.y = f( sg.c2.y ) }
+					}
+					m.nodes = s0.nodes
+					m.segs = s0.segs
+					// the two sides stretched differently, and arcs stay circular: re-smooth
+					for ( let j = 1; j < m.nodes.length-1; j++ ) { smoothNode( m, j ) }
 				} else if ( d.k == 'node' ) {
 					const node = m.nodes[d.i]
 					// stay off the far side of the axis, and keep the first point the lowest
@@ -1817,8 +1933,8 @@
 					return lscmMap( fn, LSCM_U, nv )
 				}
 				const U = conformalMap( surface.spline, params.squash )
-				// with facets on, facet() puts the point at angle v + u*twist
-				const tw = (params.facet == true) ? params.twist : 0.0
+				// with facets or the teardrop on, the point is at angle v + u*twist
+				const tw = (params.facet == true || params.teardrop == true) ? params.twist : 0.0
 				return function( u, v, out ) {
 					out.x = v + u*tw
 					out.y = U(u)
@@ -2416,7 +2532,7 @@ G1 F3360
 
 				// only the fields the file actually carries, so a file written before an
 				// option existed leaves that option at its default
-				const fields = [ 'bottom', 'bottom_layers', 'facet', 'n_facets', 'twist', 'squash', 'puff', 'facet_foot',
+				const fields = [ 'bottom', 'bottom_layers', 'facet', 'n_facets', 'twist', 'squash', 'puff', 'facet_foot', 'teardrop', 'tear_length', 'tear_angle',
 					'texture', 'texture_amplitude', 'texture_periods', 'texture_fraction',
 					'texture_conformal', 'uv_lscm', 'surface_image', 'image_repeat', 'image_mirror', 'image_shift',
 					'image_bump', 'image_bump_amplitude', 'set_height', 'target_height', 'copies', 'loft', 'segmented' ];
@@ -2589,13 +2705,15 @@ G1 F3360
 				gui.add( params, 'facet' ).onChange( function ( value ) {
 
 					//splines.uniform.tension = value;
+					// one kind of section at a time
+					if ( value ) { params.teardrop = false; gui.controllersRecursive().forEach( c => c.updateDisplay() ) }
 					updateSplineOutline();
 					render();
 
 					} );
 
 
-				gui.add( params, 'n_facets', 3, 24 ).step( 1 ).onChange( function ( value ) {
+				gui.add( params, 'n_facets', 2, 24 ).step( 1 ).onChange( function ( value ) {
 
 					// the curvature limit (semicircular sides) depends on the facet count
 					const kmax = Math.floor( 100*facetKMax( value ) )/100; // keep to the slider step
@@ -2633,6 +2751,17 @@ G1 F3360
 					render();
 
 				} );
+				function teardropChanged() {
+					updateSplineOutline();
+					render();
+				}
+				gui.add( params, 'teardrop' ).onChange( function ( value ) {
+					// one kind of section at a time
+					if ( value ) { params.facet = false; gui.controllersRecursive().forEach( c => c.updateDisplay() ) }
+					teardropChanged();
+				} );
+				gui.add( params, 'tear_length', 0.0, 2.0 ).name( 'tip length' ).step( 0.01 ).onChange( teardropChanged );
+				gui.add( params, 'tear_angle', 0.0, 180.0 ).name( 'tip angle' ).step( 1.0 ).onChange( teardropChanged );
 				/*
 				gui.add( params, 'tension', 0, 1 ).step( 0.01 ).onChange( function ( value ) {
 
@@ -3137,6 +3266,9 @@ G1 F3360
 				ppp.points = splineHelperObjects.map( x => ({ x: x.position.x , y: x.position.y }) ) ;
 				ppp.puff = params.puff;
 				ppp.facet_foot = params.facet_foot;
+				ppp.teardrop = params.teardrop;
+				ppp.tear_length = params.tear_length;
+				ppp.tear_angle = params.tear_angle;
 				ppp.squash = params.squash;
 				ppp.twist = params.twist;
 				ppp.texture = params.texture;
