@@ -65,6 +65,55 @@
 				right: calc( 100vw - var(--view-w) );
 				max-height: var(--view-h);
 			}
+			/* the credit line, along the bottom at the right */
+			#info {
+				top: auto;
+				bottom: 0;
+				text-align: right;
+				white-space: nowrap;
+			}
+			/* Copy share link, just left of the control panel (245px wide, 15px from the right) */
+			#share-button {
+				position: fixed;
+				top: 0;
+				right: 268px;
+				z-index: 2;
+				height: 24px;
+				padding: 0 10px;
+				border: 0;
+				border-radius: 0 0 3px 3px;
+				background: #1f1f1f;
+				color: #ebebeb;
+				font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+				font-size: 11px;
+				text-transform: none;
+				white-space: nowrap;
+			}
+			#share-button:hover {
+				background: #424242;
+			}
+			@media all and ( max-width: 640px ) {
+				/* the control panel is at the bottom left here: the button takes the top right
+				   corner, and the credit line sits above the panel's title bar */
+				#share-button {
+					right: 0;
+					height: 30px;
+					font-size: 13px;
+				}
+				#info {
+					bottom: 28px;
+					font-size: 11px;
+				}
+			}
+			body.split #share-button {
+				right: calc( 100vw - var(--view-w) + 249px );
+			}
+			body.split #info {
+				bottom: auto;
+				top: calc( var(--view-h) - 30px );
+				width: var(--view-w);
+				font-size: 11px;
+			}
 		</style>
 	</head>
 	<body>
@@ -84,6 +133,8 @@
 			<svg width="300" height="380"></svg>
 			<div>click a segment or point to select it; drag the handles</div>
 		</div>
+
+		<button id="share-button">Copy share link</button>
 
 		<div id="info">
 			<a href="https://www.instagram.com/nik.ceramics/" target="_blank" rel="noopener">@nik.ceramics</a>
@@ -2433,6 +2484,9 @@ G1 F3360
 						c.name( text )
 						setTimeout( function() { c.name( name ) }, 1500 )
 					}
+					const b = document.getElementById( 'share-button' )
+					b.textContent = text
+					setTimeout( function() { b.textContent = 'Copy share link' }, 1500 )
 				}
 				// the old way to copy, which also works on a page that is not served securely
 				// (such as this app over plain http on a local network)
@@ -3031,6 +3085,7 @@ G1 F3360
 
 				// a share link opens its design in place of the default
 				loadFromLink();
+				document.getElementById( 'share-button' ).addEventListener( 'click', function() { copyShareLink( simpleView ) } );
 				window.addEventListener( 'hashchange', loadFromLink );
 
 			}

@@ -32,7 +32,8 @@ not work. Any recent Chrome, Firefox or Safari is fine.
   radius. Tip angle is the angle at the tip: 180 is no corner at all, smaller
   angles go through a pointed egg, the classic teardrop with straight sides,
   and concave sides, down to a cusp at 0. Twist carries the tip around the pot.
-- **Copy share link** puts the current design in a link and copies it. Opening
+- **Copy share link**, in the panel and as a button beside it at the top of
+  the screen, puts the current design in a link and copies it. Opening
   the link opens pot toy with that design, so a design can go back and forth
   by email or message. The design is in the part of the address after `#`,
   which is not sent to the server. **Copy share link (simplified view)** makes
