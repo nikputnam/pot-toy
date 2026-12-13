@@ -326,31 +326,64 @@
 				return z;
 			}
 
+			function facetKMax( n_facets ) {
+				return 1.0/Math.sin( Math.PI/n_facets );
+			}
+
+			// Point at fraction f along the circular arc from p1 to p2 (in the xz plane)
+			// whose radius is 1/k times the radius of the circle that an n_facets-gon
+			// with this side would be inscribed in. k = 0 is the straight chord, k = 1 is
+			// that circle, k > 1 bulges past it, k < 0 curves inward.
+			function facetArc( p1, p2, f, k, n_facets, pt ) {
+				const hx = 0.5*( p2.x - p1.x );
+				const hz = 0.5*( p2.z - p1.z );
+				const sa = Math.max( -1.0, Math.min( 1.0, k*Math.sin( Math.PI/n_facets ) ) );
+				const alpha = Math.asin( sa ); // half the angle the arc subtends
+				let along = 2.0*f - 1.0; // -1..1 along the chord, in half chords
+				let out = 0.0; // outward from the chord, in half chords
+				if ( Math.abs( sa ) > 1e-9 ) {
+					const theta = ( 2.0*f - 1.0 )*alpha;
+					along = Math.sin( theta )/sa;
+					out = ( Math.cos( theta ) - Math.cos( alpha ) )/sa;
+				}
+				// outward normal of the chord is ( hz, -hx ) for v running counterclockwise
+				pt.x = 0.5*( p1.x + p2.x ) + along*hx + out*hz;
+				pt.y = p1.y + f*( p2.y - p1.y );
+				pt.z = 0.5*( p1.z + p2.z ) + along*hz - out*hx;
+			}
+
+			// Most negative k for facetArc: there neighbouring sides are tangent where
+			// they meet (a cusp along the radius); past it they cross each other.
+			function facetKMin( n_facets ) {
+				return -1.0/Math.tan( Math.PI/n_facets );
+			}
+
+			// puff is the relative curvature k of the sides, see facetArc().
 			function facet( surf, n_facets, twist, puff ) {
 
+				const k = Math.max( facetKMin( n_facets ), Math.min( facetKMax( n_facets ), puff ) );
 				return function(u, v0, pt) {
-				//	const pufff = 1.0/( ( 1+Math.exp(-30.0*(u-0.1)) )*(1+Math.exp(-30.0*(-u+0.9))) ) //min(1,10*u,10*(1-u)) ;
-					//const pufff = (1-Math.exp(-u*20.0))*(1-Math.exp((-1+u)*20.0)); //min(1,10*u,10*(1-u)) ;
-                   // taper at bottom only
-					const pufff = (1-Math.exp(-u*10.0)); //min(1,10*u,10*(1-u)) ;
+					// taper at bottom only: the foot is the unfaceted section
+					const pufff = (1-Math.exp(-u*10.0));
 					const v = v0 + u*twist ;
-					const phase = ( (v0) * n_facets)%1;
+					const phase = ( ( (v0) * n_facets)%1 + 1 )%1;
 					const deltav = phase / n_facets;
-					//const va =  (1.0/n_facets)* (     Math.floor( v * n_facets )) - ((u*twist)%1) ;
-					//const vb =  (1.0/n_facets)* ( 1.0+Math.floor( v * n_facets )) - ((u*twist)%1) ;
-					//const vb =  va + (1.0/n_facets);
 					const va = v-deltav;
 					const vb = va+(1.0/n_facets);
-					const f = phase ; // ((v - va)%1) * n_facets; 
+					const f = phase ;
 					surf(u,va,point1);
 					surf(u,vb,point2);
 					surf(u,v ,point3);
-					pt.x = point3.x - pufff*(puff-1)*( point1.x + f*( point2.x - point1.x ) - point3.x);
-					pt.y = point3.y - pufff*(puff-1)*( point1.y + f*( point2.y - point1.y ) - point3.y);
-					pt.z = point3.z - pufff*(puff-1)*( point1.z + f*( point2.z - point1.z ) - point3.z);
-//					pt.y = point1.y + f*( point2.y - point1.y );
-//					pt.z = point1.z + f*( point2.z - point1.z );
-
+					// what is left of the unfaceted section after the k = 1 arc (nothing
+					// for a round pot) fades out with the taper, so the foot is exact
+					facetArc( point1, point2, f, 1.0, n_facets, pt );
+					const rx = (1-pufff)*( point3.x - pt.x );
+					const ry = (1-pufff)*( point3.y - pt.y );
+					const rz = (1-pufff)*( point3.z - pt.z );
+					facetArc( point1, point2, f, 1.0 + pufff*( k - 1.0 ), n_facets, pt );
+					pt.x += rx;
+					pt.y += ry;
+					pt.z += rz;
 				}
 			}
 
@@ -1870,7 +1903,11 @@ G1 F3360
 
 				gui.add( params, 'n_facets', 3, 24 ).step( 1 ).onChange( function ( value ) {
 
-					//splines.uniform.tension = value;
+					// the curvature limit (semicircular sides) depends on the facet count
+					const kmax = Math.floor( 100*facetKMax( value ) )/100; // keep to the slider step
+					const kmin = Math.ceil( 100*facetKMin( value ) )/100;
+					params.puff = Math.max( kmin, Math.min( kmax, params.puff ) );
+					puffCtl.min( kmin ).max( kmax ).updateDisplay();
 					updateSplineOutline();
 					render();
 
@@ -1890,9 +1927,8 @@ G1 F3360
 					render();
 
 				} );
-				gui.add( params, 'puff', -10, 10 ).step( 0.1 ).onChange( function ( value ) {
+				const puffCtl = gui.add( params, 'puff', Math.ceil( 100*facetKMin( params.n_facets ) )/100, Math.floor( 100*facetKMax( params.n_facets ) )/100 ).name( 'facet curvature' ).step( 0.01 ).onChange( function ( value ) {
 
-				//	splines.uniform.tension = value;
 					updateSplineOutline();
 					render();
 

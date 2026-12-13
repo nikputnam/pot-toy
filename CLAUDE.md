@@ -78,7 +78,7 @@ path** (texture, layer structure, feed) belongs in `spiralPath()` or
 |---|---|
 | `params` (object near the top) | Every user-adjustable setting, with its default. The GUI edits these fields directly. |
 | `sor()` | Surface of revolution: profile point at `u`, rotated by `v`; `squash` flattens z. |
-| `facet()` | Wraps a surface function to give it `n_facets` flat sides, with `twist` and `puff`. |
+| `facet()` | Wraps a surface function to give it `n_facets` sides, with `twist`. Each side is a circular arc; `puff` is its relative curvature k (0 flat, 1 round, >1 lobed, <0 scalloped), see `facetArc()`. |
 | `bbox()` | Bounding box of the current pot in scene units. |
 | `scale_factor()` | Millimeters per scene unit for export. Default fits the pot in a `max_height` x `max_width` box; `set_height` overrides with `target_height`. |
 | `spiralPath()` | The wall toolpath: one turn per layer, rising continuously. Applies the texture. Prepends `bottomPath()` when `params.bottom`. |

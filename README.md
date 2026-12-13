@@ -27,7 +27,9 @@ not work. Any recent Chrome, Firefox or Safari is fine.
 
 - **Control points** are the red spheres. Drag them to change the profile.
   `addPoint` and `removePoint` in the panel add or remove one at the top.
-- **facet / n_facets / twist / puff / squash** change the cross-section.
+- **facet / n_facets / twist / facet curvature / squash** change the cross-section.
+  Each facet side is a circular arc; facet curvature is 0 for flat sides, 1 for
+  round (unfaceted), above 1 for lobes, below 0 for scallops.
 - **Texture** has two sections.
   - **Sine wave** adds a radial sine wave to the toolpath: amplitude in
     millimeters, whole periods per turn, and a fractional period that shifts
