@@ -27,6 +27,15 @@ not work. Any recent Chrome, Firefox or Safari is fine.
 
 - **Control points** are the red spheres. Drag them to change the profile.
   `addPoint` and `removePoint` in the panel add or remove one at the top.
+- **Segmented profile (experimental)** replaces the control points with a 2D
+  editor at the bottom left. The profile is a chain of segments, each a
+  circular arc (straight when its green handle is on the chord) or a cubic
+  bezier (blue handles). Click a segment or point to select it, then split
+  the segment, switch its type, or delete the point. A joint is smooth (round
+  marker: the segments stay tangent) or a corner (square marker); "smooth /
+  corner" switches the selected point.
+  The orange arrows under the first point move the whole profile toward or
+  away from the axis.
 - **facet / n_facets / twist / facet curvature / squash** change the cross-section.
   Each facet side is a circular arc; facet curvature is 0 for flat sides, 1 for
   round (unfaceted), above 1 for lobes, below 0 for scallops.

@@ -13,6 +13,34 @@
 			a {
 				color: #08f;
 			}
+			/* 2D editor of the segmented profile; see drawProfileEditor() */
+			#profile-editor {
+				display: none;
+				position: absolute;
+				left: 10px;
+				bottom: 10px;
+				z-index: 2;
+				padding: 6px;
+				background: rgba(20,20,20,0.88);
+				border: 1px solid #555;
+				border-radius: 4px;
+				color: #ccc;
+				font-size: 11px;
+				line-height: 16px;
+				user-select: none;
+				-webkit-user-select: none;
+			}
+			#profile-editor button {
+				font-family: inherit;
+				font-size: 11px;
+				margin: 0 4px 4px 0;
+				text-transform: none;
+			}
+			#profile-editor svg {
+				display: block;
+				background: #111;
+				touch-action: none;
+			}
 		</style>
 	</head>
 	<body>
@@ -20,6 +48,17 @@
 		<div id="container">
 			<div id="overlay">
 			</div>
+		</div>
+
+		<div id="profile-editor">
+			<div>
+				<button data-act="split">split segment</button>
+				<button data-act="type">arc / b&eacute;zier</button>
+				<button data-act="delete">delete point</button>
+				<button data-act="smooth">smooth / corner</button>
+			</div>
+			<svg width="300" height="380"></svg>
+			<div>click a segment or point to select it; drag the handles</div>
 		</div>
 
 		<div id="info">
@@ -146,6 +185,9 @@
 				loadImage: loadImage,
 				image_bump: false,
 				image_bump_amplitude: 1.0,
+
+				segmented: false,
+				resetSegments: undoable( resetSegments ),
 
 				loft: false,
 				addSection: undoable( addSection ),
@@ -326,6 +368,7 @@
 				return z;
 			}
 
+			// Largest |k| for facetArc: there each side is a full semicircle.
 			function facetKMax( n_facets ) {
 				return 1.0/Math.sin( Math.PI/n_facets );
 			}
@@ -417,6 +460,22 @@
 			const SCALE_HANDLE_GAP = 80.0
 			let scaleDrag = null
 
+			// Segmented profile mode: the profile is a chain of segments instead of the
+			// spline through the control points. nodes[i] and nodes[i+1] are the ends of
+			// segs[i], which is { type: 'arc', bulge } or { type: 'bezier', c1, c2 }.
+			// A node with smooth: true keeps the two segments that meet there tangent;
+			// see smoothNode().
+			// All coordinates are scene units, x = radius, y = height. null until the
+			// mode is first turned on; see seedProfileSegs().
+			let profileSegs = null
+			// what is selected in the 2D editor: { kind: 'seg' | 'node', i }, or null
+			let profileSel = null
+			let profileDrag = null
+			// model to editor pixels: px = pad + (x - x0)*k, py = height - pad - foot - (y - y0)*k
+			// foot is room under the profile for the radius handle
+			const profileView = { k: 1.0, x0: 0.0, y0: 0.0, pad: 18, foot: 18 }
+			const SEG_LUT = 24
+
 			// undo history of the control point positions; see pushUndo()
 			const undoStack = []
 			let redoStack = []
@@ -452,6 +511,472 @@
 					fn = facet( fn, params.n_facets, params.twist, params.puff ) ;
 				}
 				return fn
+			}
+
+			function segmentedOn() {
+				return params.segmented && !params.loft && profileSegs !== null
+			}
+
+			// Point at t in 0..1 along segment i of a segmented profile.
+			// An arc's bulge is its sagitta over half its chord (0 straight, +-1 a
+			// semicircle), positive to the left going from the first end to the second.
+			function segPoint( model, i, t, out ) {
+				const a = model.nodes[i], b = model.nodes[i+1], sg = model.segs[i]
+				if ( sg.type == 'bezier' ) {
+					const m = 1.0-t
+					const w0 = m*m*m, w1 = 3.0*m*m*t, w2 = 3.0*m*t*t, w3 = t*t*t
+					out.x = w0*a.x + w1*sg.c1.x + w2*sg.c2.x + w3*b.x
+					out.y = w0*a.y + w1*sg.c1.y + w2*sg.c2.y + w3*b.y
+				} else if ( Math.abs( sg.bulge ) < 1e-6 ) {
+					out.x = a.x + t*( b.x - a.x )
+					out.y = a.y + t*( b.y - a.y )
+				} else {
+					const k = sg.bulge
+					const hx = 0.5*( b.x - a.x ), hy = 0.5*( b.y - a.y )
+					// center, on the chord's bisector
+					const c = ( k*k - 1.0 )/( 2.0*k )
+					const cx = 0.5*( a.x + b.x ) - hy*c, cy = 0.5*( a.y + b.y ) + hx*c
+					const ang = -4.0*Math.atan( k )*t
+					const rx = a.x - cx, ry = a.y - cy
+					out.x = cx + rx*Math.cos( ang ) - ry*Math.sin( ang )
+					out.y = cy + rx*Math.sin( ang ) + ry*Math.cos( ang )
+				}
+				out.z = 0.0
+				return out
+			}
+
+			// The bulge of the arc from a to b that passes through p.
+			function bulgeThrough( a, b, p ) {
+				const hx = 0.5*( b.x - a.x ), hy = 0.5*( b.y - a.y )
+				const hh = hx*hx + hy*hy
+				if ( hh == 0.0 ) { return 0.0 }
+				return ( ( p.x - 0.5*( a.x + b.x ) )*( -hy ) + ( p.y - 0.5*( a.y + b.y ) )*hx )/hh
+			}
+
+			// A segmented profile as a curve: getPoint( u ) like the spline's, with u
+			// proportional to length along the profile. joints[i] is u at nodes[i].
+			function segmentProfile( model ) {
+				const n = model.segs.length
+				const luts = [], lengths = [], points = [], joints = [ 0.0 ]
+				let total = 0.0
+				for ( let i = 0; i < n; i++ ) {
+					const lut = [ 0.0 ]
+					let prev = segPoint( model, i, 0.0, new THREE.Vector3() )
+					let len = 0.0
+					for ( let j = 1; j <= SEG_LUT; j++ ) {
+						const p = segPoint( model, i, j/SEG_LUT, new THREE.Vector3() )
+						len += p.distanceTo( prev )
+						lut.push( len )
+						points.push( p )
+						prev = p
+					}
+					luts.push( lut )
+					lengths.push( len )
+					total += len
+				}
+				let acc = 0.0
+				for ( let i = 0; i < n; i++ ) { acc += lengths[i]; joints.push( total > 0.0 ? acc/total : (i+1)/n ) }
+				return {
+					// only its length is used, for sample counts in bbox() and spiralPath()
+					points: points,
+					joints: joints,
+					lengths: lengths,
+					getPoint: function( u, target ) {
+						const out = target || new THREE.Vector3()
+						let d = Math.max( 0.0, Math.min( 1.0, u ) )*total
+						let i = 0
+						while ( i < n-1 && d > lengths[i] ) { d -= lengths[i]; i++ }
+						const lut = luts[i]
+						let j = 1
+						while ( j < SEG_LUT && lut[j] < d ) { j++ }
+						const span = lut[j] - lut[j-1]
+						const t = ( j-1 + ( span > 0.0 ? ( d - lut[j-1] )/span : 0.0 ) )/SEG_LUT
+						return segPoint( model, i, Math.max( 0.0, Math.min( 1.0, t ) ), out )
+					}
+				}
+			}
+
+			// Rows of the preview mesh for a segmented profile: every joint gets a row, so
+			// corners stay sharp. Returns the row count and g, which maps the mesh's
+			// evenly spaced u to the profile's u.
+			function segmentRows( profile ) {
+				const n = profile.lengths.length
+				const total = profile.lengths.reduce( (a,b) => a+b, 0.0 )
+				const want = Math.max( 60, 12*n )
+				const counts = profile.lengths.map( l => Math.max( 2, Math.round( total > 0.0 ? want*l/total : want/n ) ) )
+				const starts = [ 0 ]
+				for ( const c of counts ) { starts.push( starts[ starts.length-1 ] + c ) }
+				const rows = starts[n]
+				return { rows: rows, g: function( u ) {
+					const x = Math.max( 0.0, Math.min( 1.0, u ) )*rows
+					let i = 0
+					while ( i < n-1 && x > starts[i+1] ) { i++ }
+					const f = ( x - starts[i] )/counts[i]
+					return profile.joints[i] + f*( profile.joints[i+1] - profile.joints[i] )
+				} }
+			}
+
+			// Smooth joints. The segments on either side of a smooth node share a tangent
+			// there. A bezier follows by turning its handle; an arc follows by changing
+			// its bulge, which turns its other end too, so the change is passed on from
+			// joint to joint until it reaches a bezier, a corner or the end.
+
+			// Unit direction of travel of segment i at its start (end = 0) or finish (1).
+			function segTangent( m, i, end ) {
+				const a = m.nodes[i], b = m.nodes[i+1], sg = m.segs[i]
+				let tx = b.x - a.x, ty = b.y - a.y
+				if ( sg.type == 'bezier' ) {
+					const hx = end == 0 ? sg.c1.x - a.x : b.x - sg.c2.x
+					const hy = end == 0 ? sg.c1.y - a.y : b.y - sg.c2.y
+					if ( Math.hypot( hx, hy ) > 1e-9 ) { tx = hx; ty = hy }
+				} else {
+					// the chord, turned by half the arc's angle
+					const ang = ( end == 0 ? 2.0 : -2.0 )*Math.atan( sg.bulge )
+					const cx = tx*Math.cos( ang ) - ty*Math.sin( ang )
+					ty = tx*Math.sin( ang ) + ty*Math.cos( ang )
+					tx = cx
+				}
+				const l = Math.hypot( tx, ty ) || 1.0
+				return { x: tx/l, y: ty/l }
+			}
+
+			// Give segment i the tangent t at its start (end = 0) or finish (1).
+			function conformSeg( m, i, end, t ) {
+				const a = m.nodes[i], b = m.nodes[i+1], sg = m.segs[i]
+				const dx = b.x - a.x, dy = b.y - a.y
+				if ( sg.type == 'bezier' ) {
+					if ( end == 0 ) {
+						const l = Math.hypot( sg.c1.x - a.x, sg.c1.y - a.y ) || Math.hypot( dx, dy )/3.0
+						sg.c1.x = a.x + l*t.x; sg.c1.y = a.y + l*t.y
+					} else {
+						const l = Math.hypot( b.x - sg.c2.x, b.y - sg.c2.y ) || Math.hypot( dx, dy )/3.0
+						sg.c2.x = b.x - l*t.x; sg.c2.y = b.y - l*t.y
+					}
+				} else {
+					// the angle from the chord to the tangent is half the arc's angle
+					const phi = Math.atan2( dx*t.y - dy*t.x, dx*t.x + dy*t.y )
+					const k = Math.tan( 0.5*phi )*( end == 0 ? 1.0 : -1.0 )
+					sg.bulge = Math.max( -3.0, Math.min( 3.0, k ) )
+				}
+			}
+
+			function smoothAt( m, j ) {
+				return j > 0 && j < m.nodes.length-1 && m.nodes[j].smooth === true
+			}
+
+			// Segment i changed: the segments above it follow, through the smooth joints.
+			function smoothUp( m, i ) {
+				while ( i >= 0 && i < m.segs.length-1 && smoothAt( m, i+1 ) ) {
+					conformSeg( m, i+1, 0, segTangent( m, i, 1 ) )
+					if ( m.segs[i+1].type != 'arc' ) { break }
+					i++
+				}
+			}
+
+			// The same, for the segments below it.
+			function smoothDown( m, i ) {
+				while ( i > 0 && i < m.segs.length && smoothAt( m, i ) ) {
+					conformSeg( m, i-1, 1, segTangent( m, i, 0 ) )
+					if ( m.segs[i-1].type != 'arc' ) { break }
+					i--
+				}
+			}
+
+			// Make the joint at nodes[j] smooth, if it is marked so. The lower segment
+			// leads and the upper follows, except that a bezier follows an arc: turning
+			// its handle disturbs nothing else.
+			function smoothNode( m, j ) {
+				if ( !smoothAt( m, j ) ) { return }
+				if ( m.segs[j-1].type == 'bezier' && m.segs[j].type == 'arc' ) { smoothDown( m, j ) }
+				else { smoothUp( m, j-1 ) }
+			}
+
+			// Start the segmented profile from the spline: a smooth joint at every control
+			// point, joined by beziers that follow the spline's tangents.
+			function seedProfileSegs() {
+				const c = splines.centripetal
+				const n = positions.length
+				const nodes = positions.map( (p,i) => ({ x: p.x, y: p.y, smooth: i > 0 && i < n-1 }) )
+				const segs = []
+				for ( let i = 0; i < n-1; i++ ) {
+					const a = nodes[i], b = nodes[i+1]
+					const d = Math.hypot( b.x - a.x, b.y - a.y )/3.0
+					const t0 = c.getTangent( i/(n-1) ), t1 = c.getTangent( (i+1)/(n-1) )
+					segs.push( { type: 'bezier',
+						c1: { x: a.x + t0.x*d, y: a.y + t0.y*d },
+						c2: { x: b.x - t1.x*d, y: b.y - t1.y*d } } )
+				}
+				profileSegs = { nodes: nodes, segs: segs }
+				profileSel = null
+			}
+
+			function resetSegments() {
+				if ( !params.segmented ) { return }
+				seedProfileSegs()
+				profileChanged( true )
+			}
+
+			// Split segment i in two at t, keeping its shape.
+			function splitSegment( i, t ) {
+				const m = profileSegs
+				const a = m.nodes[i], b = m.nodes[i+1], sg = m.segs[i]
+				const p = segPoint( m, i, t, new THREE.Vector3() )
+				// the two halves are tangent where they meet
+				const mid = { x: p.x, y: p.y, smooth: true }
+				let s1, s2
+				if ( sg.type == 'bezier' ) {
+					// de Casteljau
+					const lerp = ( p, q ) => ({ x: p.x + t*( q.x - p.x ), y: p.y + t*( q.y - p.y ) })
+					const p01 = lerp( a, sg.c1 ), p12 = lerp( sg.c1, sg.c2 ), p23 = lerp( sg.c2, b )
+					s1 = { type: 'bezier', c1: p01, c2: lerp( p01, p12 ) }
+					s2 = { type: 'bezier', c1: lerp( p12, p23 ), c2: p23 }
+				} else {
+					// the same circle: the bulge is the tangent of a quarter of the arc's angle
+					const q = Math.atan( sg.bulge )
+					s1 = { type: 'arc', bulge: Math.tan( t*q ) }
+					s2 = { type: 'arc', bulge: Math.tan( (1.0-t)*q ) }
+				}
+				m.nodes.splice( i+1, 0, mid )
+				m.segs.splice( i, 1, s1, s2 )
+			}
+
+			// Remove the joint nodes[j], joining the segments on either side of it.
+			function deleteNode( j ) {
+				const m = profileSegs
+				if ( j <= 0 || j >= m.nodes.length-1 ) { return }
+				const a = m.nodes[j-1], b = m.nodes[j+1]
+				const s1 = m.segs[j-1], s2 = m.segs[j]
+				let sg = { type: 'arc', bulge: 0.0 }
+				if ( s1.type == 'bezier' || s2.type == 'bezier' ) {
+					sg = { type: 'bezier',
+						c1: s1.type == 'bezier' ? s1.c1 : { x: a.x + ( b.x - a.x )/3.0, y: a.y + ( b.y - a.y )/3.0 },
+						c2: s2.type == 'bezier' ? s2.c2 : { x: b.x - ( b.x - a.x )/3.0, y: b.y - ( b.y - a.y )/3.0 } }
+				}
+				m.nodes.splice( j, 1 )
+				m.segs.splice( j-1, 2, sg )
+				smoothUp( m, j-1 )
+				smoothDown( m, j-1 )
+			}
+
+			// Switch segment i between arc and bezier, keeping it close to its shape.
+			function toggleSegmentType( i ) {
+				const m = profileSegs
+				const a = m.nodes[i], b = m.nodes[i+1], sg = m.segs[i]
+				const p = new THREE.Vector3()
+				if ( sg.type == 'bezier' ) {
+					// the arc through the bezier's middle
+					segPoint( m, i, 0.5, p )
+					let k = bulgeThrough( a, b, p )
+					if ( Math.abs( k ) < 0.03 ) { k = 0.0 }
+					m.segs[i] = { type: 'arc', bulge: Math.max( -3.0, Math.min( 3.0, k ) ) }
+				} else {
+					// handles along the arc's end tangents, of the length that best fits a circle
+					const k = sg.bulge
+					const len = ( 2.0/3.0 )*0.5*Math.hypot( b.x - a.x, b.y - a.y )*( 1.0 + k*k )
+					const e = 1e-3
+					segPoint( m, i, e, p )
+					let d = Math.hypot( p.x - a.x, p.y - a.y )
+					const c1 = { x: a.x + len*( p.x - a.x )/d, y: a.y + len*( p.y - a.y )/d }
+					segPoint( m, i, 1.0-e, p )
+					d = Math.hypot( p.x - b.x, p.y - b.y )
+					const c2 = { x: b.x + len*( p.x - b.x )/d, y: b.y + len*( p.y - b.y )/d }
+					m.segs[i] = { type: 'bezier', c1: c1, c2: c2 }
+				}
+				smoothUp( m, i )
+				smoothDown( m, i )
+			}
+
+			// Fit the whole profile, with its handles, in the editor.
+			function fitProfileView() {
+				const svg = document.querySelector( '#profile-editor svg' )
+				const W = svg.clientWidth || 300, H = svg.clientHeight || 380
+				const m = profileSegs
+				const pts = m.nodes.slice()
+				const p = new THREE.Vector3()
+				for ( let i = 0; i < m.segs.length; i++ ) {
+					if ( m.segs[i].type == 'bezier' ) { pts.push( m.segs[i].c1, m.segs[i].c2 ) }
+					for ( let j = 1; j < 8; j++ ) { segPoint( m, i, j/8, p ); pts.push( { x: p.x, y: p.y } ) }
+				}
+				// the axis is always in view
+				let x0 = 0.0, x1 = 0.0, y0 = Infinity, y1 = -Infinity
+				for ( const q of pts ) {
+					x0 = Math.min( x0, q.x ); x1 = Math.max( x1, q.x )
+					y0 = Math.min( y0, q.y ); y1 = Math.max( y1, q.y )
+				}
+				const pad = profileView.pad
+				profileView.k = Math.min( ( W - 2*pad )/Math.max( x1 - x0, 1e-6 ), ( H - 2*pad - profileView.foot )/Math.max( y1 - y0, 1e-6 ) )
+				profileView.x0 = x0
+				profileView.y0 = y0
+			}
+
+			function drawProfileEditor() {
+				const panel = document.getElementById( 'profile-editor' )
+				const on = segmentedOn()
+				panel.style.display = on ? 'block' : 'none'
+				if ( !on ) { return }
+				const svg = panel.querySelector( 'svg' )
+				const H = svg.clientHeight || 380, W = svg.clientWidth || 300
+				const m = profileSegs, v = profileView
+				const X = x => ( v.pad + ( x - v.x0 )*v.k ).toFixed( 1 )
+				const Y = y => ( H - v.pad - v.foot - ( y - v.y0 )*v.k ).toFixed( 1 )
+				const p = new THREE.Vector3()
+				const selSeg = ( profileSel !== null && profileSel.kind == 'seg' ) ? profileSel.i : -1
+				const selNode = ( profileSel !== null && profileSel.kind == 'node' ) ? profileSel.i : -1
+				let h = ''
+				// the axis of the pot and the level of the bottom
+				h += `<line x1="${X(0)}" y1="0" x2="${X(0)}" y2="${H}" stroke="#555" stroke-dasharray="4 4"/>`
+				h += `<line x1="0" y1="${Y(m.nodes[0].y)}" x2="${W}" y2="${Y(m.nodes[0].y)}" stroke="#333"/>`
+				h += `<line x1="${X(0)}" y1="${Y(m.nodes[0].y)}" x2="${X(m.nodes[0].x)}" y2="${Y(m.nodes[0].y)}" stroke="#888" stroke-width="2"/>`
+				let handles = ''
+				for ( let i = 0; i < m.segs.length; i++ ) {
+					const sg = m.segs[i], a = m.nodes[i], b = m.nodes[i+1]
+					let pl = ''
+					for ( let j = 0; j <= SEG_LUT; j++ ) { segPoint( m, i, j/SEG_LUT, p ); pl += X(p.x) + ',' + Y(p.y) + ' ' }
+					h += `<polyline points="${pl}" fill="none" stroke="${ i == selSeg ? '#f80' : '#ddd' }" stroke-width="2"/>`
+					// a wide invisible copy, to make the segment easy to click
+					h += `<polyline points="${pl}" fill="none" stroke="transparent" stroke-width="14" data-k="seg" data-i="${i}" style="cursor:pointer"/>`
+					if ( sg.type == 'bezier' ) {
+						handles += `<line x1="${X(a.x)}" y1="${Y(a.y)}" x2="${X(sg.c1.x)}" y2="${Y(sg.c1.y)}" stroke="#48f"/>`
+						handles += `<line x1="${X(b.x)}" y1="${Y(b.y)}" x2="${X(sg.c2.x)}" y2="${Y(sg.c2.y)}" stroke="#48f"/>`
+						handles += `<circle cx="${X(sg.c1.x)}" cy="${Y(sg.c1.y)}" r="5" fill="#48f" data-k="c1" data-i="${i}" style="cursor:move"/>`
+						handles += `<circle cx="${X(sg.c2.x)}" cy="${Y(sg.c2.y)}" r="5" fill="#48f" data-k="c2" data-i="${i}" style="cursor:move"/>`
+					} else {
+						segPoint( m, i, 0.5, p )
+						handles += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="5" fill="#4c4" data-k="arc" data-i="${i}" style="cursor:move"/>`
+					}
+				}
+				h += handles
+				for ( let i = 0; i < m.nodes.length; i++ ) {
+					const q = m.nodes[i]
+					// corners are squares, smooth joints are round
+					h += `<rect x="${ X(q.x) - 5 }" y="${ Y(q.y) - 5 }" width="10" height="10" rx="${ smoothAt( m, i ) ? 5 : 0 }" fill="${ i == 0 ? '#fa0' : '#f00' }" stroke="${ i == selNode ? '#fff' : 'none' }" stroke-width="2" data-k="node" data-i="${i}" style="cursor:move"/>`
+				}
+				// the radius handle, under the first point: drag it sideways to move the
+				// whole profile toward or away from the axis
+				const rx = parseFloat( X(m.nodes[0].x) ), ry = parseFloat( Y(m.nodes[0].y) ) + 20
+				h += `<line x1="${rx}" y1="${ry-15}" x2="${rx}" y2="${ry}" stroke="#fa0"/>`
+				h += `<path d="M${rx-11},${ry} l7,-6 v12 z M${rx+11},${ry} l-7,-6 v12 z" fill="#fa0"/>`
+				h += `<rect x="${rx-12}" y="${ry-8}" width="24" height="16" fill="transparent" data-k="shift" style="cursor:ew-resize"/>`
+				svg.innerHTML = h
+				panel.querySelector( '[data-act="split"]' ).disabled = selSeg < 0
+				panel.querySelector( '[data-act="type"]' ).disabled = selSeg < 0
+				panel.querySelector( '[data-act="delete"]' ).disabled = !( selNode > 0 && selNode < m.nodes.length-1 )
+				panel.querySelector( '[data-act="smooth"]' ).disabled = !( selNode > 0 && selNode < m.nodes.length-1 )
+			}
+
+			// after an edit to profileSegs: rebuild the pot and redraw the editor
+			function profileChanged( refit ) {
+				if ( refit && profileSegs !== null ) { fitProfileView() }
+				updateSplineOutline()
+				render()
+				drawProfileEditor()
+			}
+
+			function profilePointer( event ) {
+				const svg = document.querySelector( '#profile-editor svg' )
+				const r = svg.getBoundingClientRect()
+				const v = profileView
+				return { x: v.x0 + ( event.clientX - r.left - v.pad )/v.k,
+					y: v.y0 + ( r.height - v.pad - v.foot - ( event.clientY - r.top ) )/v.k }
+			}
+
+			function profilePointerDown( event ) {
+				const k = event.target.dataset ? event.target.dataset.k : undefined
+				if ( k === undefined ) { profileSel = null; drawProfileEditor(); return }
+				const i = parseInt( event.target.dataset.i )
+				profileSel = k == 'shift' ? null : { kind: k == 'node' ? 'node' : 'seg', i: i }
+				if ( k != 'seg' ) {
+					pushUndo()
+					profileDrag = { k: k, i: i, last: profilePointer( event ) }
+					event.currentTarget.setPointerCapture( event.pointerId )
+				}
+				drawProfileEditor()
+			}
+
+			function profilePointerMove( event ) {
+				if ( profileDrag === null ) { return }
+				const m = profileSegs, d = profileDrag
+				const q = profilePointer( event )
+				if ( d.k == 'shift' ) {
+					// every point and handle moves sideways together; no point crosses the axis
+					let dx = q.x - d.last.x
+					for ( const node of m.nodes ) { dx = Math.max( dx, -node.x ) }
+					for ( const node of m.nodes ) { node.x += dx }
+					for ( const sg of m.segs ) {
+						if ( sg.type == 'bezier' ) { sg.c1.x += dx; sg.c2.x += dx }
+					}
+					d.last.x += dx
+				} else if ( d.k == 'node' ) {
+					const node = m.nodes[d.i]
+					// stay off the far side of the axis, and keep the first point the lowest
+					let nx = Math.max( 0.0, q.x ), ny = q.y
+					if ( d.i == 0 ) {
+						for ( let j = 1; j < m.nodes.length; j++ ) { ny = Math.min( ny, m.nodes[j].y ) }
+					} else {
+						ny = Math.max( ny, m.nodes[0].y )
+					}
+					const dx = nx - node.x, dy = ny - node.y
+					node.x = nx; node.y = ny
+					// the bezier handles at this joint go with it
+					if ( d.i > 0 && m.segs[d.i-1].type == 'bezier' ) { m.segs[d.i-1].c2.x += dx; m.segs[d.i-1].c2.y += dy }
+					if ( d.i < m.segs.length && m.segs[d.i].type == 'bezier' ) { m.segs[d.i].c1.x += dx; m.segs[d.i].c1.y += dy }
+					// moving an end of an arc turns it at both ends
+					smoothNode( m, d.i )
+					smoothUp( m, d.i )
+					smoothDown( m, d.i-1 )
+				} else if ( d.k == 'arc' ) {
+					let k = bulgeThrough( m.nodes[d.i], m.nodes[d.i+1], q )
+					// snap to straight
+					if ( Math.abs( k ) < 0.03 ) { k = 0.0 }
+					m.segs[d.i].bulge = Math.max( -3.0, Math.min( 3.0, k ) )
+					smoothUp( m, d.i )
+					smoothDown( m, d.i )
+				} else {
+					m.segs[d.i][d.k].x = q.x
+					m.segs[d.i][d.k].y = q.y
+					if ( d.k == 'c1' ) { smoothDown( m, d.i ) } else { smoothUp( m, d.i ) }
+				}
+				profileChanged( false )
+			}
+
+			function profilePointerUp( event ) {
+				if ( profileDrag === null ) { return }
+				profileDrag = null
+				dropUndoIfUnchanged()
+				profileChanged( true )
+			}
+
+			function profileAction( event ) {
+				const act = event.target.dataset ? event.target.dataset.act : undefined
+				if ( act === undefined || profileSel === null || !segmentedOn() ) { return }
+				pushUndo()
+				if ( act == 'split' && profileSel.kind == 'seg' ) {
+					splitSegment( profileSel.i, 0.5 )
+					profileSel = { kind: 'node', i: profileSel.i+1 }
+				} else if ( act == 'type' && profileSel.kind == 'seg' ) {
+					toggleSegmentType( profileSel.i )
+				} else if ( act == 'delete' && profileSel.kind == 'node' ) {
+					deleteNode( profileSel.i )
+					profileSel = null
+				} else if ( act == 'smooth' && profileSel.kind == 'node' && profileSel.i > 0 && profileSel.i < profileSegs.nodes.length-1 ) {
+					const node = profileSegs.nodes[ profileSel.i ]
+					node.smooth = !( node.smooth === true )
+					smoothNode( profileSegs, profileSel.i )
+				}
+				dropUndoIfUnchanged()
+				profileChanged( true )
+			}
+
+			function initProfileEditor() {
+				const panel = document.getElementById( 'profile-editor' )
+				const svg = panel.querySelector( 'svg' )
+				svg.addEventListener( 'pointerdown', profilePointerDown )
+				svg.addEventListener( 'pointermove', profilePointerMove )
+				svg.addEventListener( 'pointerup', profilePointerUp )
+				svg.addEventListener( 'pointercancel', profilePointerUp )
+				panel.addEventListener( 'click', profileAction )
+				// keep presses in the editor from reaching the 3D view's handlers
+				panel.addEventListener( 'pointerdown', function( event ) { event.stopPropagation() } )
 			}
 
 			function addSectionHandles( pts ) {
@@ -537,7 +1062,7 @@
 			function showHandles() {
 				transformControl.detach();
 				transformControl.showZ = params.loft;
-				for (const h of splineHelperObjects) { h.visible = !params.loft }
+				for (const h of splineHelperObjects) { h.visible = !params.loft && !params.segmented }
 				for (const ring of sections) { for (const h of ring) { h.visible = params.loft && ring === selectedSection } }
 			}
 
@@ -1733,7 +2258,7 @@ G1 F3360
 				const fields = [ 'bottom', 'bottom_layers', 'facet', 'n_facets', 'twist', 'squash', 'puff',
 					'texture', 'texture_amplitude', 'texture_periods', 'texture_fraction',
 					'texture_conformal', 'uv_lscm', 'surface_image', 'image_repeat', 'image_mirror', 'image_shift',
-					'image_bump', 'image_bump_amplitude', 'set_height', 'target_height', 'copies', 'loft' ];
+					'image_bump', 'image_bump_amplitude', 'set_height', 'target_height', 'copies', 'loft', 'segmented' ];
 				for ( const f of fields ) {
 					if ( model[ f ] !== undefined ) { params[ f ] = model[ f ] }
 				}
@@ -1753,13 +2278,20 @@ G1 F3360
 				} else if ( params.loft ) {
 					params.loft = false;
 				}
+				const ps = model.profile_segments;
+				if ( ps && Array.isArray( ps.nodes ) && Array.isArray( ps.segs ) && ps.nodes.length == ps.segs.length + 1 && ps.segs.length >= 1 ) {
+					profileSegs = ps;
+					profileSel = null;
+				} else if ( params.segmented ) {
+					params.segmented = false;
+				}
 
 				load( model.points.map( p => new THREE.Vector3( p.x, p.y, 0 ) ) );
 				dropUndoIfUnchanged();
 				showHandles();
 				updateSurfaceImage();
 				gui.controllersRecursive().forEach( c => c.updateDisplay() );
-				render();
+				profileChanged( true );
 
 			}
 
@@ -1949,12 +2481,29 @@ G1 F3360
 				gui.add( params, 'undo' ).name( 'Undo (Ctrl/Cmd-Z)' );
 				gui.add( params, 'redo' ).name( 'Redo (Shift-Ctrl/Cmd-Z)' );
 
+				let sgf = gui.addFolder( 'Segmented profile (experimental)' );
+				sgf.add( params, 'segmented' ).name( 'Edit profile as segments' ).onChange( function() {
+					if (params.segmented) {
+						// one mode at a time
+						params.loft = false;
+						if (profileSegs === null) { seedProfileSegs() }
+					}
+					selectSection( null );
+					gui.controllersRecursive().forEach( c => c.updateDisplay() );
+					profileChanged( true );
+				} );
+				sgf.add( params, 'resetSegments' ).name( 'Reset segments from control points' );
+				sgf.close();
+
 				let lft = gui.addFolder( 'Loft (experimental)' );
 				lft.add( params, 'loft' ).name( 'Loft between sections' ).onChange( function() {
 					if (params.loft && sections.length == 0) { seedSections() }
+					if (params.loft) { params.segmented = false }
 					selectSection( null );
+					gui.controllersRecursive().forEach( c => c.updateDisplay() );
 					updateSplineOutline();
 					render();
+					drawProfileEditor();
 				} );
 				lft.add( params, 'addSection' ).name( 'Add section' );
 				lft.add( params, 'removeSection' ).name( 'Remove section' );
@@ -2152,6 +2701,7 @@ G1 F3360
 				} );
 				controls.update();
 
+				initProfileEditor();
 				document.addEventListener( 'pointerdown', loftPickHandle, true );
 				document.addEventListener( 'pointerdown', onPointerDown );
 				document.addEventListener( 'pointerup', onPointerUp );
@@ -2202,7 +2752,7 @@ G1 F3360
 
 				object.castShadow = true;
 				object.receiveShadow = true;
-				object.visible = !params.loft;
+				object.visible = !params.loft && !params.segmented;
 				scene.add( object );
 				splineHelperObjects.push( object );
 				return object;
@@ -2282,12 +2832,21 @@ G1 F3360
 					// the v = 0 line stands in for the profile, e.g. for the layer count in spiralPath()
 					surface.spline = surface.columns[0];
 				}
+				// segmented profile: mesh rows land on the joints; see segmentRows()
+				let rows = ARC_SEGMENTS
+				let gu = null
+				if (segmentedOn()) {
+					surface.spline = segmentProfile( profileSegs );
+					const sr = segmentRows( surface.spline )
+					rows = sr.rows
+					gu = sr.g
+				}
 
 
 				let fn = surfaceFn();
 				//surface.geometry = new ParametricGeometry( fn , ARC_SEGMENTS, ANGLE_SEGMENTS );
 
-				surface.geometry = new ParametricGeometry( fn , ARC_SEGMENTS, ANGLE_SEGMENTS );
+				surface.geometry = new ParametricGeometry( gu === null ? fn : function( u, v, pt ) { fn( gu(u), v, pt ) }, rows, ANGLE_SEGMENTS );
 
 				// replace ParametricGeometry's (u,v) texture coordinates with conformal ones:
 				// x = angle around the pot in turns, y = conformal height U in the same units,
@@ -2297,7 +2856,7 @@ G1 F3360
 				const uvpt = new THREE.Vector2()
 				const uv = surface.geometry.attributes.uv
 				for ( let i = 0; i < uv.count; i ++ ) {
-					uvmap( uv.getX(i), uv.getY(i), uvpt )
+					uvmap( gu === null ? uv.getX(i) : gu( uv.getX(i) ), uv.getY(i), uvpt )
 					uv.setXY( i, uvpt.x, uvpt.y )
 				}
 				uv.needsUpdate = true
@@ -2418,6 +2977,8 @@ G1 F3360
 				ppp.target_height = params.target_height;
 				ppp.copies = params.copies;
 				ppp.loft = params.loft;
+				ppp.segmented = params.segmented;
+				if (profileSegs !== null) { ppp.profile_segments = profileSegs }
 				if (sections.length > 0) {
 					ppp.sections = sections.map( ring => ring.map( h => ({ x: h.position.x, y: h.position.y, z: h.position.z }) ) );
 				}
@@ -2460,6 +3021,7 @@ G1 F3360
 			function pointsState() {
 				return JSON.stringify( {
 					profile: splineHelperObjects.map( h => h.position.toArray() ),
+					segs: profileSegs,
 					sections: sections.map( ring => ring.map( h => h.position.toArray() ) )
 				} )
 			}
@@ -2503,21 +3065,28 @@ G1 F3360
 						addSectionHandles( ring.map( p => new THREE.Vector3( ...p ) ) )
 					}
 				}
+				// a snapshot from before segmented mode was first turned on has no segments
+				if ( model.segs ) {
+					profileSegs = model.segs
+					profileSel = null
+					if ( params.segmented ) { fitProfileView() }
+				}
 				load( model.profile.map( p => new THREE.Vector3( ...p ) ) )
 				showHandles()
 				if ( params.loft && sel >= 0 && sel < sections.length ) { selectSection( sections[sel] ) }
 				updateSplineOutline()
 				render()
+				drawProfileEditor()
 			}
 
 			function undo() {
-				if ( undoStack.length == 0 || transformControl.dragging || scaleDrag !== null ) { return }
+				if ( undoStack.length == 0 || transformControl.dragging || scaleDrag !== null || profileDrag !== null ) { return }
 				redoStack.push( pointsState() )
 				applyPointsState( undoStack.pop() )
 			}
 
 			function redo() {
-				if ( redoStack.length == 0 || transformControl.dragging || scaleDrag !== null ) { return }
+				if ( redoStack.length == 0 || transformControl.dragging || scaleDrag !== null || profileDrag !== null ) { return }
 				undoStack.push( pointsState() )
 				applyPointsState( redoStack.pop() )
 			}
@@ -2558,6 +3127,8 @@ G1 F3360
 					loftPointerDown( event );
 					return;
 				}
+				// the control points are hidden; the profile is edited in the 2D editor
+				if (params.segmented) { return }
 
 				const intersects = raycaster.intersectObjects( splineHelperObjects, false );
 
