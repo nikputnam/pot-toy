@@ -27,6 +27,13 @@ not work. Any recent Chrome, Firefox or Safari is fine.
 
 - **Control points** are the red spheres. Drag them to change the profile.
   `addPoint` and `removePoint` in the panel add or remove one at the top.
+- **Copy share link** puts the current design in a link and copies it. Opening
+  the link opens pot toy with that design, so a design can go back and forth
+  by email or message. The design is in the part of the address after `#`,
+  which is not sent to the server. **Copy share link (simplified view)** makes
+  a link that also hides the printing controls, for a collaborator who is only
+  shaping the pot; "Show all controls" brings them back. A loaded surface
+  image and the printer settings do not travel in the link.
 - **Segmented profile (experimental)** replaces the control points with a 2D
   editor at the bottom left. The profile is a chain of segments, each a
   circular arc (straight when its green handle is on the chord) or a cubic
@@ -36,9 +43,14 @@ not work. Any recent Chrome, Firefox or Safari is fine.
   corner" switches the selected point.
   The orange arrows under the first point move the whole profile toward or
   away from the axis.
+  On a small screen the window is split, with the pot in one part and the
+  editor in the other.
+- **Double click or double tap** the 3D view to bring the whole pot back into view.
 - **facet / n_facets / twist / facet curvature / squash** change the cross-section.
   Each facet side is a circular arc; facet curvature is 0 for flat sides, 1 for
   round (unfaceted), above 1 for lobes, below 0 for scallops.
+  The facets fade out toward the bottom so the foot is round; "facets reach
+  the foot" turns the fade off.
 - **Texture** has two sections.
   - **Sine wave** adds a radial sine wave to the toolpath: amplitude in
     millimeters, whole periods per turn, and a fractional period that shifts

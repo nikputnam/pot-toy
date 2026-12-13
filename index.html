@@ -41,6 +41,30 @@
 				background: #111;
 				touch-action: none;
 			}
+			/* Small screens with the profile editor on: the 3D view and the editor each
+			   get their own part of the screen; see applyLayout(), which sets the sizes */
+			body.split #profile-editor {
+				box-sizing: border-box;
+				border-radius: 0;
+				flex-direction: column;
+			}
+			body.split #profile-editor svg {
+				width: 100%;
+				height: auto;
+				flex: 1 1 0;
+				min-height: 0;
+			}
+			body.split #profile-editor button {
+				font-size: 13px;
+				padding: 6px 8px;
+			}
+			body.split .lil-gui.root {
+				top: 0;
+				bottom: auto;
+				left: auto;
+				right: calc( 100vw - var(--view-w) );
+				max-height: var(--view-h);
+			}
 		</style>
 	</head>
 	<body>
@@ -123,6 +147,9 @@
 
 			const geometry = new THREE.BoxGeometry( 50, 50, 50 );
 			let transformControl;
+			let controls;
+			// the size of the 3D view, and whether the window is split; see applyLayout()
+			const layout = { w: 0, h: 0, split: false }
 
 			const ARC_SEGMENTS = 40;
 			const ANGLE_SEGMENTS = 90;
@@ -138,6 +165,7 @@
 				n_facets: 9,
 				twist: 0.0, 
 				puff: 0.0, 
+				facet_foot: false,
 				squash: 1.0, 
 				uniform: false,
 				tension: 0.5,
@@ -148,6 +176,9 @@
 				undo: undo,
 				redo: redo,
 				exportJson: exportJson,
+				shareLink: function() { copyShareLink( simpleView ) },
+				shareLinkSimple: function() { copyShareLink( true ) },
+				showAllControls: function() { setSimpleView( false ) },
 				exportToObj: exportToObj,
 				exportGcode: exportGcode,
 				restoreGcode: restoreGcode,
@@ -401,13 +432,14 @@
 				return -1.0/Math.tan( Math.PI/n_facets );
 			}
 
-			// puff is the relative curvature k of the sides, see facetArc().
-			function facet( surf, n_facets, twist, puff ) {
+			// puff is the relative curvature k of the sides, see facetArc(). The facets
+			// fade out toward the bottom, leaving the foot unfaceted, unless to_foot.
+			function facet( surf, n_facets, twist, puff, to_foot ) {
 
 				const k = Math.max( facetKMin( n_facets ), Math.min( facetKMax( n_facets ), puff ) );
 				return function(u, v0, pt) {
 					// taper at bottom only: the foot is the unfaceted section
-					const pufff = (1-Math.exp(-u*10.0));
+					const pufff = to_foot ? 1.0 : (1-Math.exp(-u*10.0));
 					const v = v0 + u*twist ;
 					const phase = ( ( (v0) * n_facets)%1 + 1 )%1;
 					const deltav = phase / n_facets;
@@ -508,7 +540,7 @@
 			function surfaceFn() {
 				let fn = params.loft ? loft( surface.columns, params.squash ) : sor( surface.spline, params.squash );
 				if (params.facet == true) {
-					fn = facet( fn, params.n_facets, params.twist, params.puff ) ;
+					fn = facet( fn, params.n_facets, params.twist, params.puff, params.facet_foot ) ;
 				}
 				return fn
 			}
@@ -812,7 +844,7 @@
 			function drawProfileEditor() {
 				const panel = document.getElementById( 'profile-editor' )
 				const on = segmentedOn()
-				panel.style.display = on ? 'block' : 'none'
+				applyLayout()
 				if ( !on ) { return }
 				const svg = panel.querySelector( 'svg' )
 				const H = svg.clientHeight || 380, W = svg.clientWidth || 300
@@ -834,7 +866,7 @@
 					for ( let j = 0; j <= SEG_LUT; j++ ) { segPoint( m, i, j/SEG_LUT, p ); pl += X(p.x) + ',' + Y(p.y) + ' ' }
 					h += `<polyline points="${pl}" fill="none" stroke="${ i == selSeg ? '#f80' : '#ddd' }" stroke-width="2"/>`
 					// a wide invisible copy, to make the segment easy to click
-					h += `<polyline points="${pl}" fill="none" stroke="transparent" stroke-width="14" data-k="seg" data-i="${i}" style="cursor:pointer"/>`
+					h += `<polyline points="${pl}" fill="none" stroke="transparent" stroke-width="24" data-k="seg" data-i="${i}" style="cursor:pointer"/>`
 					if ( sg.type == 'bezier' ) {
 						handles += `<line x1="${X(a.x)}" y1="${Y(a.y)}" x2="${X(sg.c1.x)}" y2="${Y(sg.c1.y)}" stroke="#48f"/>`
 						handles += `<line x1="${X(b.x)}" y1="${Y(b.y)}" x2="${X(sg.c2.x)}" y2="${Y(sg.c2.y)}" stroke="#48f"/>`
@@ -866,6 +898,8 @@
 
 			// after an edit to profileSegs: rebuild the pot and redraw the editor
 			function profileChanged( refit ) {
+				// the editor has to be laid out before it can be measured
+				applyLayout()
 				if ( refit && profileSegs !== null ) { fitProfileView() }
 				updateSplineOutline()
 				render()
@@ -880,14 +914,53 @@
 					y: v.y0 + ( r.height - v.pad - v.foot - ( event.clientY - r.top ) )/v.k }
 			}
 
+			// The handle nearest the press, within reach: a finger gets a much wider reach
+			// than a mouse, since it covers the handle it is aiming at. Returns { k, i }
+			// like the data-k and data-i of the drawn handles, or null.
+			function profilePick( event ) {
+				const svg = document.querySelector( '#profile-editor svg' )
+				const r = svg.getBoundingClientRect()
+				const m = profileSegs, v = profileView
+				const px = event.clientX - r.left, py = event.clientY - r.top
+				const reach = event.pointerType == 'mouse' ? 12 : 32
+				let best = null, best_d = reach
+				const p = new THREE.Vector3()
+				const tryHandle = function( k, i, x, y, dy ) {
+					const d = Math.hypot( v.pad + ( x - v.x0 )*v.k - px, r.height - v.pad - v.foot - ( y - v.y0 )*v.k + dy - py )
+					if ( d < best_d ) { best_d = d; best = { k: k, i: i } }
+				}
+				for ( let i = 0; i < m.nodes.length; i++ ) { tryHandle( 'node', i, m.nodes[i].x, m.nodes[i].y, 0 ) }
+				for ( let i = 0; i < m.segs.length; i++ ) {
+					const sg = m.segs[i]
+					if ( sg.type == 'bezier' ) {
+						tryHandle( 'c1', i, sg.c1.x, sg.c1.y, 0 )
+						tryHandle( 'c2', i, sg.c2.x, sg.c2.y, 0 )
+					} else {
+						segPoint( m, i, 0.5, p )
+						tryHandle( 'arc', i, p.x, p.y, 0 )
+					}
+				}
+				// the radius handle is drawn 20 pixels under the first point
+				tryHandle( 'shift', NaN, m.nodes[0].x, m.nodes[0].y, 20 )
+				return best
+			}
+
 			function profilePointerDown( event ) {
-				const k = event.target.dataset ? event.target.dataset.k : undefined
+				// a handle within reach wins; otherwise the segment under the press, if any
+				const pick = profilePick( event )
+				const k = pick !== null ? pick.k : ( event.target.dataset ? event.target.dataset.k : undefined )
 				if ( k === undefined ) { profileSel = null; drawProfileEditor(); return }
-				const i = parseInt( event.target.dataset.i )
+				const i = pick !== null ? pick.i : parseInt( event.target.dataset.i )
 				profileSel = k == 'shift' ? null : { kind: k == 'node' ? 'node' : 'seg', i: i }
 				if ( k != 'seg' ) {
 					pushUndo()
-					profileDrag = { k: k, i: i, last: profilePointer( event ) }
+					// the handle keeps its distance from the press, so it does not jump to it
+					const at = profilePointer( event )
+					let hp = at
+					if ( k == 'node' ) { hp = profileSegs.nodes[i] }
+					else if ( k == 'c1' || k == 'c2' ) { hp = profileSegs.segs[i][k] }
+					else if ( k == 'arc' ) { hp = segPoint( profileSegs, i, 0.5, new THREE.Vector3() ) }
+					profileDrag = { k: k, i: i, last: at, off: { x: hp.x - at.x, y: hp.y - at.y } }
 					event.currentTarget.setPointerCapture( event.pointerId )
 				}
 				drawProfileEditor()
@@ -897,6 +970,7 @@
 				if ( profileDrag === null ) { return }
 				const m = profileSegs, d = profileDrag
 				const q = profilePointer( event )
+				if ( d.k != 'shift' ) { q.x += d.off.x; q.y += d.off.y }
 				if ( d.k == 'shift' ) {
 					// every point and handle moves sideways together; no point crosses the axis
 					let dx = q.x - d.last.x
@@ -2215,6 +2289,93 @@ G1 F3360
 			// Every G-code export begins with a comment line holding model_json(), and the
 			// JSON export is that same record on its own. Reading either one back restores
 			// the pot so a printed shape can be edited and exported again.
+			// Share links. The design travels in the page address, after the '#':
+			//   #d=<the model_json() record, base64url>          opens the design
+			//   #simple&d=<...>                                  the same, in the simplified view
+			// Nothing after the '#' is sent to the server. The simplified view hides the
+			// printing controls, for someone who is only shaping the pot.
+			let simpleView = false
+			let shareControllers = []
+
+			function shareLink( simple ) {
+				// three decimals is plenty and keeps the link short
+				const model = JSON.stringify( JSON.parse( model_json() ), ( k, v ) => typeof v == 'number' ? Math.round( v*1000 )/1000 : v )
+				const bytes = new TextEncoder().encode( model )
+				let bin = ''
+				for ( const b of bytes ) { bin += String.fromCharCode( b ) }
+				const d = btoa( bin ).replace( /\+/g, '-' ).replace( /\//g, '_' ).replace( /=+$/, '' )
+				return location.origin + location.pathname + '#' + ( simple ? 'simple&' : '' ) + 'd=' + d
+			}
+
+			function copyShareLink( simple ) {
+				const url = shareLink( simple )
+				// the link also goes in the address bar, to copy from there if the clipboard is refused
+				history.replaceState( null, '', url )
+				const done = function( text ) {
+					for ( const c of shareControllers ) {
+						const name = c._name
+						c.name( text )
+						setTimeout( function() { c.name( name ) }, 1500 )
+					}
+				}
+				// the old way to copy, which also works on a page that is not served securely
+				// (such as this app over plain http on a local network)
+				const copyOld = function() {
+					const t = document.createElement( 'textarea' )
+					t.value = url
+					t.style.position = 'fixed'
+					t.style.opacity = '0'
+					document.body.appendChild( t )
+					t.select()
+					let ok = false
+					try { ok = document.execCommand( 'copy' ) } catch (e) {}
+					document.body.removeChild( t )
+					done( ok ? 'Link copied' : 'Copy it from the address bar' )
+				}
+				// on a phone or tablet, the system's share sheet: message, mail and so on
+				if ( navigator.share && window.matchMedia( '(pointer: coarse)' ).matches ) {
+					navigator.share( { title: 'pot toy design', url: url } ).catch( function() {} )
+				} else if ( navigator.clipboard && navigator.clipboard.writeText ) {
+					navigator.clipboard.writeText( url ).then( () => done( 'Link copied' ), copyOld )
+				} else {
+					copyOld()
+				}
+			}
+
+			// Load the design in the page address, if there is one.
+			function loadFromLink() {
+				const q = new URLSearchParams( location.hash.replace( /^#/, '' ) )
+				setSimpleView( q.has( 'simple' ) )
+				const d = q.get( 'd' )
+				if ( !d ) { return }
+				let text = null
+				try {
+					const bin = atob( d.replace( /-/g, '+' ).replace( /_/g, '/' ) )
+					text = new TextDecoder().decode( Uint8Array.from( bin, ch => ch.charCodeAt( 0 ) ) )
+				} catch (e) {
+					window.alert( "That link does not hold a pot toy design." )
+					return
+				}
+				restoreFromText( text )
+			}
+
+			// The simplified view: only the controls that shape the pot.
+			function setSimpleView( on ) {
+				simpleView = on
+				const hidden_fields = [ 'bottom', 'bottom_layers', 'spiralize', 'tension', 'shareLinkSimple' ]
+				const hidden_folders = [ 'Texture', 'Export', '(Expert) Printer Settings' ]
+				// this lil-gui has no hide() on a controller; hide its row instead
+				const show = function( x, yes ) { x.domElement.style.display = yes ? '' : 'none' }
+				for ( const c of gui.controllers ) {
+					if ( hidden_fields.includes( c.property ) ) { show( c, !on ) }
+					if ( c.property == 'showAllControls' ) { show( c, on ) }
+				}
+				for ( const f of gui.folders ) {
+					if ( hidden_folders.includes( f._title ) ) { show( f, !on ) }
+				}
+				if ( on ) { gui.open() }
+			}
+
 			function restoreGcode() {
 
 				const input = document.createElement( 'input' );
@@ -2255,7 +2416,7 @@ G1 F3360
 
 				// only the fields the file actually carries, so a file written before an
 				// option existed leaves that option at its default
-				const fields = [ 'bottom', 'bottom_layers', 'facet', 'n_facets', 'twist', 'squash', 'puff',
+				const fields = [ 'bottom', 'bottom_layers', 'facet', 'n_facets', 'twist', 'squash', 'puff', 'facet_foot',
 					'texture', 'texture_amplitude', 'texture_periods', 'texture_fraction',
 					'texture_conformal', 'uv_lscm', 'surface_image', 'image_repeat', 'image_mirror', 'image_shift',
 					'image_bump', 'image_bump_amplitude', 'set_height', 'target_height', 'copies', 'loft', 'segmented' ];
@@ -2396,6 +2557,7 @@ G1 F3360
 				renderer = new THREE.WebGLRenderer( { antialias: true } );
 				renderer.setPixelRatio( window.devicePixelRatio );
 				renderer.setSize( window.innerWidth, window.innerHeight );
+				layout.w = window.innerWidth; layout.h = window.innerHeight;
 				renderer.toneMapping = THREE.ACESFilmicToneMapping;
 
 //				renderer.shadowMap.enabled = true;
@@ -2465,6 +2627,12 @@ G1 F3360
 					render();
 
 				} );
+				gui.add( params, 'facet_foot' ).name( 'facets reach the foot' ).onChange( function ( value ) {
+
+					updateSplineOutline();
+					render();
+
+				} );
 				/*
 				gui.add( params, 'tension', 0, 1 ).step( 0.01 ).onChange( function ( value ) {
 
@@ -2480,6 +2648,10 @@ G1 F3360
 				gui.add( params, 'removePoint' );
 				gui.add( params, 'undo' ).name( 'Undo (Ctrl/Cmd-Z)' );
 				gui.add( params, 'redo' ).name( 'Redo (Shift-Ctrl/Cmd-Z)' );
+
+				shareControllers = [ gui.add( params, 'shareLink' ).name( 'Copy share link' ),
+					gui.add( params, 'shareLinkSimple' ).name( 'Copy share link (simplified view)' ) ];
+				gui.add( params, 'showAllControls' ).name( 'Show all controls' );
 
 				let sgf = gui.addFolder( 'Segmented profile (experimental)' );
 				sgf.add( params, 'segmented' ).name( 'Edit profile as segments' ).onChange( function() {
@@ -2642,7 +2814,7 @@ G1 F3360
 
 				let fn =  sor(curve, params.squash);
 				if (params.facet == true) { //log("faceting on", fn); 
-					fn = facet(sor(curve, params.squash), params.n_facets, params.twist , params.puff );  }
+					fn = facet(sor(curve, params.squash), params.n_facets, params.twist , params.puff, params.facet_foot );  }
 				surface.geometry = new ParametricGeometry( fn , ARC_SEGMENTS, ANGLE_SEGMENTS );
 				surface.mesh = new THREE.Mesh( surface.geometry,  new THREE.MeshBasicMaterial( { color: 0x00ff00 } ) ); 
 
@@ -2674,7 +2846,7 @@ G1 F3360
 			
 
 				// Controls
-				const controls = new OrbitControls( camera, renderer.domElement );
+				controls = new OrbitControls( camera, renderer.domElement );
 				controls.damping = 0.2;
 				controls.addEventListener( 'change', render,  { passive: false } );
 
@@ -2707,6 +2879,8 @@ G1 F3360
 				document.addEventListener( 'pointerup', onPointerUp );
 				document.addEventListener( 'pointermove', onPointerMove );
 				window.addEventListener( 'resize', onWindowResize );
+				// double click or double tap: back to a full view of the pot
+				renderer.domElement.addEventListener( 'dblclick', frameCamera );
 				window.addEventListener( 'keydown', onKeyDown );
 
 				var rgbl = new RGBELoader()
@@ -2726,6 +2900,9 @@ G1 F3360
 				//controls.update();
 				//renderer.render( scene, camera );
 
+				// a share link opens its design in place of the default
+				loadFromLink();
+				window.addEventListener( 'hashchange', loadFromLink );
 
 			}
 
@@ -2959,6 +3136,7 @@ G1 F3360
 				ppp.n_facets = params.n_facets;
 				ppp.points = splineHelperObjects.map( x => ({ x: x.position.x , y: x.position.y }) ) ;
 				ppp.puff = params.puff;
+				ppp.facet_foot = params.facet_foot;
 				ppp.squash = params.squash;
 				ppp.twist = params.twist;
 				ppp.texture = params.texture;
@@ -3112,8 +3290,7 @@ G1 F3360
 				onDownPosition.x = event.clientX;
 				onDownPosition.y = event.clientY;
 
-				pointer.x = ( event.clientX / window.innerWidth ) * 2 - 1;
-				pointer.y = - ( event.clientY / window.innerHeight ) * 2 + 1;
+				setPointer( event );
 
 				//	log("pointerdown",[onDownPosition,pointer])
 				/*
@@ -3154,8 +3331,7 @@ G1 F3360
 			// stops there, so it does not also start moving the section or the view.
 			function loftPickHandle( event ) {
 				if ( !params.loft || selectedSection === null || event.target !== renderer.domElement ) { return }
-				pointer.x = ( event.clientX / window.innerWidth ) * 2 - 1;
-				pointer.y = - ( event.clientY / window.innerHeight ) * 2 + 1;
+				setPointer( event );
 				raycaster.setFromCamera( pointer, camera );
 				const sh = raycaster.intersectObjects( scaleHandles, false );
 				if ( sh.length > 0 ) {
@@ -3182,7 +3358,7 @@ G1 F3360
 
 				if (loftRings !== null) {
 					// about 8 pixels at the distance of the pot
-					raycaster.params.Line.threshold = 8.0 * 2.0*camera.position.length()*Math.tan( camera.fov*Math.PI/360.0 ) / window.innerHeight;
+					raycaster.params.Line.threshold = 8.0 * 2.0*camera.position.length()*Math.tan( camera.fov*Math.PI/360.0 ) / renderer.domElement.clientHeight;
 					const hits = raycaster.intersectObjects( loftRings.children, false );
 					if ( hits.length > 0 ) {
 						selectSection( hits[0].object.userData.section );
@@ -3222,20 +3398,79 @@ G1 F3360
 			function onPointerMove( event ) {
 
 			//	log("pointermove",event)
-				pointer.x = ( event.clientX / window.innerWidth ) * 2 - 1;
-				pointer.y = - ( event.clientY / window.innerHeight ) * 2 + 1;
+				setPointer( event );
 
 				if ( scaleDrag !== null ) { scaleSection( event.shiftKey ) }
 				enforceFirstPointBottom()
 			}
 
+			// the pointer in the 3D view's normalized coordinates, for the raycaster
+			function setPointer( event ) {
+				const r = renderer.domElement.getBoundingClientRect();
+				pointer.x = ( ( event.clientX - r.left ) / r.width ) * 2 - 1;
+				pointer.y = - ( ( event.clientY - r.top ) / r.height ) * 2 + 1;
+			}
+
+			// Size the 3D view and place the profile editor. Normally the view fills the
+			// window and the editor floats over its corner. On a small screen with the
+			// editor on, the window is split instead: the view on top and the editor
+			// below, or side by side when the window is wider than it is tall.
+			function applyLayout() {
+				const w = window.innerWidth, h = window.innerHeight
+				const on = segmentedOn()
+				const split = on && Math.min( w, h ) <= 600
+				const panel = document.getElementById( 'profile-editor' )
+				panel.style.display = on ? ( split ? 'flex' : 'block' ) : 'none'
+				document.body.classList.toggle( 'split', split )
+				let vw = w, vh = h
+				if ( split ) {
+					if ( h >= w ) { vh = Math.round( 0.42*h ) } else { vw = Math.round( 0.5*w ) }
+					panel.style.left = ( h >= w ? 0 : vw ) + 'px'
+					panel.style.top = ( h >= w ? vh : 0 ) + 'px'
+					panel.style.width = ( h >= w ? w : w - vw ) + 'px'
+					panel.style.height = ( h >= w ? h - vh : h ) + 'px'
+					panel.style.bottom = 'auto'
+				} else {
+					for ( const k of [ 'left', 'top', 'width', 'height', 'bottom' ] ) { panel.style[k] = '' }
+				}
+				// where the control panel may go; see the body.split rule in the styles
+				document.body.style.setProperty( '--view-w', vw + 'px' )
+				document.body.style.setProperty( '--view-h', vh + 'px' )
+				const entered = split && !layout.split
+				const resized = vw != layout.w || vh != layout.h
+				layout.w = vw; layout.h = vh; layout.split = split
+				if ( resized ) {
+					camera.aspect = vw / vh;
+					camera.updateProjectionMatrix();
+					renderer.setSize( vw, vh );
+				}
+				if ( entered ) {
+					// the view just got much smaller: out of its way, and the pot back in it
+					gui.close()
+					frameCamera()
+				} else if ( resized ) {
+					render()
+				}
+			}
+
+			// Point the camera at the pot, from its usual direction, far enough to see all of it.
+			function frameCamera() {
+				const box = bbox()
+				const c = new THREE.Vector3( 0.5*( box[0][0] + box[0][1] ), 0.5*( box[1][0] + box[1][1] ), 0.5*( box[2][0] + box[2][1] ) )
+				const radius = 0.5*Math.hypot( box[0][1] - box[0][0], box[1][1] - box[1][0], box[2][1] - box[2][0] )
+				// the narrower of the vertical and horizontal fields of view
+				const half = Math.atan( Math.tan( camera.fov*Math.PI/360.0 )*Math.min( 1.0, camera.aspect ) )
+				const dist = 1.1*radius/Math.sin( half )
+				controls.target.copy( c )
+				camera.position.copy( c ).add( new THREE.Vector3( 0, 1, 2 ).normalize().multiplyScalar( dist ) )
+				controls.update()
+				render()
+			}
+
 			function onWindowResize() {
 
-				camera.aspect = window.innerWidth / window.innerHeight;
-				camera.updateProjectionMatrix();
-
-				renderer.setSize( window.innerWidth, window.innerHeight );
-
+				applyLayout();
+				if ( segmentedOn() ) { fitProfileView(); drawProfileEditor() }
 				render();
 
 			}

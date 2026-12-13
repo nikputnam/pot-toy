@@ -87,6 +87,7 @@ path** (texture, layer structure, feed) belongs in `spiralPath()` or
 | `bottomPath()` | The `bottom_layers` bottom layers: each a perimeter loop along the textured ring `fn(0, v)`, then a `rasterLayer()` fill of `bottomOutline()` inset one line width from the wall, rows alternating between the x and z directions. |
 | `exportGcode()` | Converts the path to mm, moves it to the bed center, computes extrusion, adds the printer header/footer and `;LAYER_CHANGE` markers, downloads the file. |
 | `exportToObj()`, `exportJson()` | Other exports. `model_json()` is the settings record that also goes into the G-code header as a comment. |
+| `shareLink()`, `loadFromLink()`, `setSimpleView()` | Share links: the `model_json()` record, base64url, in the address as `#d=...`; `#simple&d=...` also turns on the simplified view, which hides the printing controls. `loadFromLink()` runs at the end of `init()` and restores through `restoreFromText()`. |
 | `init()` | Builds the scene, lights, camera, the lil-gui panel, the control-point handles, and loads the default shape via `load([...])`. |
 | `updateSplineOutline()` | Rebuilds the mesh (and toolpath preview if `spiralize`) from the current control points and params. Call it after any change. |
 | `render()` | Draws one frame. Rendering is on demand, not continuous, so call it after changes. |
